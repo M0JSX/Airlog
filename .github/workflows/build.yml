@@ -31,23 +31,77 @@ jobs:
         shell: pwsh
         run: ./build_windows.ps1
 
-      # Setup's stop script must leave nothing running from the install folder (a locked
-      # vcruntime140.dll blocked an upgrade): try it on a stand-in folder with a program running.
-      - name: Test Setup's stop script
+      # The real installer, run as a user would (silently): a fresh install, an upgrade while the service
+      # and a stuck program are running from the folder (a locked vcruntime140.dll once broke an upgrade),
+      # then uninstall. Setup must finish each without hanging and leave the service answering.
+      - name: Test Setup (install, upgrade, uninstall)
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          $setup = (Get-ChildItem dist\Airlog-Setup-*.exe)[0].FullName
+          $app = "$env:ProgramFiles\Airlog"
+          function Run-Setup($exe, $log) {
+            $t = Measure-Command {
+              $p = Start-Process $exe -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=$log" -PassThru -Wait
+            }
+            Write-Host ("   exit {0} after {1:N0} s" -f $p.ExitCode, $t.TotalSeconds)
+            if ($p.ExitCode) { throw "$exe exited $($p.ExitCode)" }
+          }
+          function Show-Log($log) {
+            Select-String -Path $log -Pattern "Airlog Recorder service|Closing|Could not list" | ForEach-Object { Write-Host "   $($_.Line)" }
+          }
+          function Check-Running {
+            $s = Get-Service AirlogRecorder -ErrorAction Stop
+            if ($s.Status -ne 'Running') { throw "service is $($s.Status)" }
+            $r = Invoke-WebRequest http://127.0.0.1:8080/api/status -UseBasicParsing -TimeoutSec 10
+            if ($r.StatusCode -ne 200) { throw "web UI answered $($r.StatusCode)" }
+            $rules = @(Get-NetFirewallRule -DisplayName "Airlog Recorder" -ErrorAction SilentlyContinue)
+            if ($rules.Count -ne 4) { throw "$($rules.Count) firewall rules, expected 4" }
+            $res = (Get-Content "$env:ProgramData\Airlog\logs\install.result" -Raw).Trim()
+            if ($res -ne '0') { throw "install.result is '$res'" }
+            Write-Host "   service running, web UI answering, 4 firewall rules"
+          }
+
+          Write-Host "-- fresh install"
+          Run-Setup $setup "$env:RUNNER_TEMP\setup1.log"
+          Show-Log "$env:RUNNER_TEMP\setup1.log"
+          Check-Running
+
+          Write-Host "-- upgrade with the service and a stuck program running from the folder"
+          Copy-Item "$env:SystemRoot\System32\PING.EXE" "$app\stuck.exe"
+          $stuck = Start-Process "$app\stuck.exe" -ArgumentList "-n 600 127.0.0.1" -PassThru -WindowStyle Hidden
+          Start-Sleep 1
+          if ($stuck.HasExited) { throw "the stand-in didn't start" }
+          Run-Setup $setup "$env:RUNNER_TEMP\setup2.log"
+          Show-Log "$env:RUNNER_TEMP\setup2.log"
+          if (-not $stuck.HasExited) { throw "Setup left stuck.exe running" }
+          if (-not (Select-String -Path "$env:RUNNER_TEMP\setup2.log" -Pattern "Closing .*stuck\.exe" -Quiet)) {
+            throw "Setup didn't log closing stuck.exe"
+          }
+          Check-Running
+
+          Write-Host "-- uninstall"
+          Run-Setup "$app\unins000.exe" "$env:RUNNER_TEMP\uninstall.log"
+          # The uninstaller re-launches itself from a temp folder, so wait for it to finish.
+          $end = (Get-Date).AddSeconds(120)
+          while (((Get-Service AirlogRecorder -ErrorAction SilentlyContinue) -or (Test-Path "$app\Airlog.exe")) -and (Get-Date) -lt $end) {
+            Start-Sleep 1
+          }
+          if (Get-Service AirlogRecorder -ErrorAction SilentlyContinue) { throw "service still installed" }
+          if (Test-Path "$app\Airlog.exe") { throw "Airlog.exe still in Program Files" }
+          if (@(Get-NetFirewallRule -DisplayName "Airlog Recorder" -ErrorAction SilentlyContinue).Count) { throw "firewall rules left behind" }
+          Write-Host "   service, files and firewall rules removed"
+
+      - name: Setup logs
+        if: always()
         shell: pwsh
         run: |
-          $dir = Join-Path $env:RUNNER_TEMP "Fake Airlog"
-          New-Item -ItemType Directory -Force $dir | Out-Null
-          Copy-Item "$env:SystemRoot\System32\PING.EXE" "$dir\Airlog.exe"
-          $p = Start-Process "$dir\Airlog.exe" -ArgumentList "-n 120 127.0.0.1" -PassThru -WindowStyle Hidden
-          Start-Sleep 1
-          if ($p.HasExited) { throw "the stand-in didn't start" }
-          $t = Measure-Command { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\stop_airlog.ps1 -Dir $dir | Write-Host }
-          Start-Sleep 1
-          $left = Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith("$dir\", [StringComparison]::OrdinalIgnoreCase) }
-          if ($left) { throw "still running from the folder: $($left.Path)" }
-          Write-Host ("OK: closed after {0:N0} s; the folder's files are free" -f $t.TotalSeconds)
-          Remove-Item "$dir\Airlog.exe"   # fails if anything still had it locked
+          foreach ($f in "setup1.log", "setup2.log", "uninstall.log") {
+            $p = "$env:RUNNER_TEMP\$f"
+            if (Test-Path $p) { Write-Host "===== $f"; Get-Content $p | Select-Object -Last 60 }
+          }
+          $il = "$env:ProgramData\Airlog\logs\install.log"
+          if (Test-Path $il) { Write-Host "===== install.log"; Get-Content $il }
 
       - uses: actions/upload-artifact@v7
         with:

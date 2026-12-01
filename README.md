@@ -86,6 +86,14 @@ in `%ProgramData%\Airlog\logs\service.log`. Recordings stay where the settings
 point; by default that's `%USERPROFILE%\Airlog` of whoever installed it. Set
 **Settings → Password** if the network isn't trusted.
 
+**Antivirus.** The builds aren't code-signed, so some antivirus products (AVG and
+Avast especially) hold or quarantine `Airlog.exe` the first time they see a new
+version. Setup shows what it's waiting for and gives up with a message rather
+than hanging; if it reports that Airlog was blocked, restore it from the
+antivirus quarantine (use its *report false positive* option too), add an
+exception for `C:\Program Files\Airlog\` and `C:\ProgramData\Airlog\`, and run
+Setup again.
+
 ### Linux
 
 Built on Debian 12, so it runs on Debian 12+, Raspberry Pi OS 12+ (64-bit),
