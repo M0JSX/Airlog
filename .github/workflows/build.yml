@@ -72,8 +72,10 @@ jobs:
           $stuck = Start-Process "$app\stuck.exe" -ArgumentList "-n 600 127.0.0.1" -PassThru -WindowStyle Hidden
           Start-Sleep 1
           if ($stuck.HasExited) { throw "the stand-in didn't start" }
-          Run-Setup $setup "$env:RUNNER_TEMP\setup2.log"
+          $t2 = Measure-Command { Run-Setup $setup "$env:RUNNER_TEMP\setup2.log" }
           Show-Log "$env:RUNNER_TEMP\setup2.log"
+          # 20 s grace for what's running, then the service install: well under 2 minutes.
+          if ($t2.TotalSeconds -gt 120) { throw ("the upgrade took {0:N0} s" -f $t2.TotalSeconds) }
           if (-not $stuck.HasExited) { throw "Setup left stuck.exe running" }
           if (-not (Select-String -Path "$env:RUNNER_TEMP\setup2.log" -Pattern "Closing .*stuck\.exe" -Quiet)) {
             throw "Setup didn't log closing stuck.exe"

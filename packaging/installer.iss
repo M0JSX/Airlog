@@ -82,6 +82,14 @@ const
 var
   WorkPage: TOutputProgressWizardPage;
 
+// Real time, not loop counts: each WMI process listing takes a second or two.
+function GetTickCount: DWord; external 'GetTickCount@kernel32.dll stdcall';
+
+function SecondsSince(Start: DWord): Integer;
+begin
+  Result := (GetTickCount - Start) div 1000;
+end;
+
 procedure InitializeWizard;
 begin
   WorkPage := CreateOutputProgressPage('Airlog Recorder service', '');
@@ -144,6 +152,7 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code, I: Integer;
+  Start: DWord;
 begin
   Result := '';
   WorkPage.SetText('Stopping the Airlog Recorder service...', '');
@@ -152,7 +161,8 @@ begin
   try
     Exec(ExpandConstant('{sys}\sc.exe'), 'stop ' + ServiceName, '', SW_HIDE, ewWaitUntilTerminated, Code);
     I := 0;
-    while (I < 20000 div StepMs) and (FromApp('', False) > 0) do
+    Start := GetTickCount;
+    while (SecondsSince(Start) < 20) and (FromApp('', False) > 0) do
     begin
       Sleep(StepMs);
       I := I + 1;
@@ -173,15 +183,15 @@ end;
 // install.result (its exit code) when it's done; install.log has the details.
 function InstallService: String;
 var
-  Code, I, Limit: Integer;
+  Code, I, LastCheck: Integer;
   ResultFile: String;
   Res: AnsiString;
-  Warned: Boolean;
+  Warned, TimedOut: Boolean;
+  Start: DWord;
 begin
   Result := '';
   ResultFile := ExpandConstant('{commonappdata}\Airlog\logs\install.result');
   DeleteFile(ResultFile);
-  Limit := 300000 div StepMs;            // 5 minutes
   WorkPage.SetText('Installing and starting the Airlog Recorder service...', '');
   Tick(0);
   WorkPage.Show;
@@ -193,22 +203,33 @@ begin
       Exit;
     end;
     I := 0;
+    LastCheck := 0;
     Warned := False;
-    while not FileExists(ResultFile) and (I < Limit) do
+    TimedOut := False;
+    Start := GetTickCount;
+    while not FileExists(ResultFile) do
     begin
+      if SecondsSince(Start) >= 300 then     // 5 minutes
+      begin
+        TimedOut := True;
+        Break;
+      end;
       Sleep(StepMs);
       I := I + 1;
       Tick(I);
-      if (not Warned) and (I >= 15000 div StepMs) then
+      if (not Warned) and (SecondsSince(Start) >= 15) then
       begin
         WorkPage.SetText('Still installing the Airlog Recorder service...',
                          'If antivirus software is checking Airlog.exe, allow it to run.');
         Warned := True;
       end;
       // Every 5 s after the first 10: did it stop without finishing (blocked or killed)?
-      if (I >= 10000 div StepMs) and (I mod (5000 div StepMs) = 0) and
-         (FromApp('--install-service', False) = 0) and not FileExists(ResultFile) then
-        Break;
+      if (SecondsSince(Start) >= 10) and (SecondsSince(Start) - LastCheck >= 5) then
+      begin
+        LastCheck := SecondsSince(Start);
+        if (FromApp('--install-service', False) = 0) and not FileExists(ResultFile) then
+          Break;
+      end;
     end;
     if FileExists(ResultFile) then
     begin
@@ -216,7 +237,7 @@ begin
       if Trim(String(Res)) <> '0' then
         Result := 'Airlog.exe reported an error.';
     end
-    else if I >= Limit then
+    else if TimedOut then
       Result := 'Airlog.exe was still going after 5 minutes.'
     else
       Result := 'Airlog.exe stopped before finishing (antivirus software may have blocked it).';
