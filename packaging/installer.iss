@@ -1,5 +1,5 @@
 ; Inno Setup script for Airlog. Built by build_windows.ps1 after PyInstaller:
-;   iscc /DAppVersion=1.6.16 packaging\installer.iss
+;   iscc /DAppVersion=1.6.17 packaging\installer.iss
 ; Output: dist\Airlog-Setup-<version>.exe
 ;
 ; Installs to Program Files and registers the "Airlog Recorder" Windows service
@@ -7,7 +7,7 @@
 ; Running a newer Setup over an existing install upgrades it in place.
 
 #ifndef AppVersion
-  #define AppVersion "1.6.16"
+  #define AppVersion "1.6.17"
 #endif
 
 [Setup]
@@ -44,15 +44,14 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 ; Shortcuts made by a manual "Airlog.exe --install-service"; Setup makes its own below.
 Type: files; Name: "{commonprograms}\Airlog.lnk"
 Type: files; Name: "{commondesktop}\Airlog.lnk"
+; The classic desktop window was removed in 1.6.17: its shortcut from older versions.
+Type: files; Name: "{group}\Airlog (classic desktop window).lnk"
 
 [Files]
 Source: "..\dist\Airlog\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
-; Used by PrepareToInstall only; not installed.
-Source: "stop_airlog.ps1"; Flags: dontcopy
 
 [Icons]
 Name: "{group}\Airlog"; Filename: "{app}\Airlog.exe"; Comment: "Open the Airlog recorder"
-Name: "{group}\Airlog (classic desktop window)"; Filename: "{app}\Airlog.exe"; Parameters: "--classic"; Comment: "All-in-one window; don't record with it while the service runs"
 Name: "{group}\Airlog service log"; Filename: "{commonappdata}\Airlog\logs\service.log"
 Name: "{group}\Uninstall Airlog"; Filename: "{uninstallexe}"
 Name: "{commondesktop}\Airlog"; Filename: "{app}\Airlog.exe"; Tasks: desktopicon
@@ -71,32 +70,199 @@ Type: filesandordirs; Name: "{app}"
 FinishedLabel=Airlog is installed and the Airlog Recorder service is running. It records in the background from startup, whether or not the Airlog window is open.%n%nOther computers on your network can use http://<this-pc>:8080/
 
 [Code]
-// Upgrade: stop the service and wait (up to 20 s) until nothing runs from the install folder, closing
-// whatever is left, so no file is locked. A fixed short wait wasn't enough: the service can report
-// "stopped" before its process has exited, and that left vcruntime140.dll in use.
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+// Setup runs no PowerShell and never waits without a limit: antivirus software (AVG, Avast) can hold a
+// hidden PowerShell script or an unfamiliar exe while it checks it, and an endless silent wait looked
+// like Setup had hung. Stopping uses sc.exe, WMI and taskkill; installing the service runs Airlog.exe
+// without waiting on it, and this page says what's happening while Setup watches for it to finish.
+
+const
+  ServiceName = 'AirlogRecorder';
+  StepMs = 250;
+
 var
-  Code: Integer;
+  WorkPage: TOutputProgressWizardPage;
+
+// Real time, not loop counts: each WMI process listing takes a second or two.
+function GetTickCount: DWord; external 'GetTickCount@kernel32.dll stdcall';
+
+function SecondsSince(Start: DWord): Integer;
 begin
-  ExtractTemporaryFile('stop_airlog.ps1');
-  WizardForm.StatusLabel.Caption := 'Stopping the Airlog Recorder service...';
-  Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{tmp}\stop_airlog.ps1') +
-       '" -Dir "' + ExpandConstant('{app}') + '"', '', SW_HIDE, ewWaitUntilTerminated, Code);
-  Result := '';
+  Result := (GetTickCount - Start) div 1000;
 end;
 
-// Register (or re-register) and start the service once the files are in place.
+procedure InitializeWizard;
+begin
+  WorkPage := CreateOutputProgressPage('Airlog Recorder service', '');
+end;
+
+// Updating the page also keeps the window responsive.
+procedure Tick(N: Integer);
+begin
+  WorkPage.SetProgress(N mod 41, 40);
+end;
+
+// Processes running from the install folder (only those whose command line contains Match, if given).
+// Kill: close them too.
+function FromApp(const Match: String; Kill: Boolean): Integer;
+var
+  Locator, Services, Procs, P: Variant;
+  I, Pid, Code: Integer;
+  Prefix, Path, Cmd: String;
+begin
+  Result := 0;
+  Prefix := Lowercase(AddBackslash(ExpandConstant('{app}')));
+  try
+    Locator := CreateOleObject('WbemScripting.SWbemLocator');
+    Services := Locator.ConnectServer('.', 'root\CIMV2');
+    Procs := Services.ExecQuery('SELECT ProcessId, ExecutablePath, CommandLine FROM Win32_Process');
+    for I := 0 to Procs.Count - 1 do
+    begin
+      P := Procs.ItemIndex(I);
+      if VarIsNull(P.ExecutablePath) then
+        Continue;
+      Path := P.ExecutablePath;
+      if Pos(Prefix, Lowercase(Path)) <> 1 then
+        Continue;
+      if Match <> '' then
+      begin
+        if VarIsNull(P.CommandLine) then
+          Continue;
+        Cmd := P.CommandLine;
+        if Pos(Lowercase(Match), Lowercase(Cmd)) = 0 then
+          Continue;
+      end;
+      Result := Result + 1;
+      if Kill then
+      begin
+        Pid := P.ProcessId;
+        Log(Format('Closing %s (%d)', [Path, Pid]));
+        Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /PID ' + IntToStr(Pid), '', SW_HIDE,
+             ewWaitUntilTerminated, Code);
+      end;
+    end;
+  except
+    Log('Could not list processes: ' + GetExceptionMessage);
+  end;
+end;
+
+// Upgrade: stop the service and wait (up to 20 s) until nothing runs from the install folder, then close
+// whatever is left, so no file is locked. The service can report "stopped" before its process has
+// exited, and an archive encoder may still be finishing its file; a locked vcruntime140.dll once broke
+// an upgrade.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code, I: Integer;
+  Start: DWord;
+begin
+  Result := '';
+  WorkPage.SetText('Stopping the Airlog Recorder service...', '');
+  Tick(0);
+  WorkPage.Show;
+  try
+    Exec(ExpandConstant('{sys}\sc.exe'), 'stop ' + ServiceName, '', SW_HIDE, ewWaitUntilTerminated, Code);
+    I := 0;
+    Start := GetTickCount;
+    while (SecondsSince(Start) < 20) and (FromApp('', False) > 0) do
+    begin
+      Sleep(StepMs);
+      I := I + 1;
+      Tick(I);
+    end;
+    if FromApp('', False) > 0 then
+    begin
+      WorkPage.SetText('Closing what is still running from the Airlog folder...', '');
+      FromApp('', True);
+      Sleep(800);
+    end;
+  finally
+    WorkPage.Hide;
+  end;
+end;
+
+// Register (or re-register) and start the service once the files are in place. Airlog.exe writes
+// install.result (its exit code) when it's done; install.log has the details.
+function InstallService: String;
+var
+  Code, I, LastCheck: Integer;
+  ResultFile: String;
+  Res: AnsiString;
+  Warned, TimedOut: Boolean;
+  Start: DWord;
+begin
+  Result := '';
+  ResultFile := ExpandConstant('{commonappdata}\Airlog\logs\install.result');
+  DeleteFile(ResultFile);
+  WorkPage.SetText('Installing and starting the Airlog Recorder service...', '');
+  Tick(0);
+  WorkPage.Show;
+  try
+    if not Exec(ExpandConstant('{app}\Airlog.exe'), '--install-service --no-shortcuts', '', SW_HIDE,
+                ewNoWait, Code) then
+    begin
+      Result := 'Windows could not run Airlog.exe: ' + SysErrorMessage(Code);
+      Exit;
+    end;
+    I := 0;
+    LastCheck := 0;
+    Warned := False;
+    TimedOut := False;
+    Start := GetTickCount;
+    while not FileExists(ResultFile) do
+    begin
+      if SecondsSince(Start) >= 300 then     // 5 minutes
+      begin
+        TimedOut := True;
+        Break;
+      end;
+      Sleep(StepMs);
+      I := I + 1;
+      Tick(I);
+      if (not Warned) and (SecondsSince(Start) >= 15) then
+      begin
+        WorkPage.SetText('Still installing the Airlog Recorder service...',
+                         'If antivirus software is checking Airlog.exe, allow it to run.');
+        Warned := True;
+      end;
+      // Every 5 s after the first 10: did it stop without finishing (blocked or killed)?
+      if (SecondsSince(Start) >= 10) and (SecondsSince(Start) - LastCheck >= 5) then
+      begin
+        LastCheck := SecondsSince(Start);
+        if (FromApp('--install-service', False) = 0) and not FileExists(ResultFile) then
+          Break;
+      end;
+    end;
+    if FileExists(ResultFile) then
+    begin
+      LoadStringFromFile(ResultFile, Res);
+      if Trim(String(Res)) <> '0' then
+        Result := 'Airlog.exe reported an error.';
+    end
+    else if TimedOut then
+      Result := 'Airlog.exe was still going after 5 minutes.'
+    else
+      Result := 'Airlog.exe stopped before finishing (antivirus software may have blocked it).';
+  finally
+    WorkPage.Hide;
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  Code: Integer;
+  Failed: String;
 begin
   if CurStep = ssPostInstall then
   begin
-    WizardForm.StatusLabel.Caption := 'Installing and starting the Airlog Recorder service...';
-    if not Exec(ExpandConstant('{app}\Airlog.exe'), '--install-service --no-shortcuts', '', SW_HIDE,
-                ewWaitUntilTerminated, Code) or (Code <> 0) then
+    Failed := InstallService;
+    if Failed = '' then
+      Log('Airlog Recorder service installed and running')
+    else
+    begin
+      Log('Airlog Recorder service install failed: ' + Failed);
       SuppressibleMsgBox('The Airlog Recorder service could not be installed or started.' + #13#10#13#10 +
-                         'Details: ' + ExpandConstant('{commonappdata}\Airlog\logs\install.log'),
+                         Failed + #13#10#13#10 +
+                         'Details: ' + ExpandConstant('{commonappdata}\Airlog\logs\install.log') + #13#10#13#10 +
+                         'If antivirus software blocked Airlog, allow it, then run Setup again.',
                          mbError, MB_OK, IDOK);
+    end;
   end;
 end;

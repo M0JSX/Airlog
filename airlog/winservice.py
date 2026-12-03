@@ -33,18 +33,27 @@ DATA_DIR = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "Airlog"
 CONFIG = DATA_DIR / "config.json"
 LOG = DATA_DIR / "logs" / "service.log"
 INSTALL_LOG = DATA_DIR / "logs" / "install.log"
+INSTALL_RESULT = DATA_DIR / "logs" / "install.result"   # exit code, for Setup (it doesn't wait on us)
 
 
-def _run(cmd: list[str], check: bool = False) -> subprocess.CompletedProcess:
-    p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
-                       creationflags=NO_WINDOW)
+def _run(cmd: list[str] | str, check: bool = False, timeout: float = 120) -> subprocess.CompletedProcess:
+    """A string is passed to Windows as it is (netsh wants its own quoting). Never waits forever: antivirus
+    software can hold a program it's checking."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
+                           creationflags=NO_WINDOW, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        p = subprocess.CompletedProcess(cmd, 1, "", f"didn't finish within {timeout:.0f} s")
+    if isinstance(cmd, str):
+        cmd = cmd.split()
     if check and p.returncode:
         raise RuntimeError(f"{' '.join(cmd[:3])} failed ({p.returncode}): {(p.stdout + p.stderr).strip()}")
     return p
 
 
-def _powershell(script: str, check: bool = True) -> subprocess.CompletedProcess:
-    return _run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script], check=check)
+def _powershell(script: str, check: bool = True, timeout: float = 120) -> subprocess.CompletedProcess:
+    return _run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script], check=check,
+                timeout=timeout)
 
 
 def _ps_quote(s: str) -> str:
@@ -158,7 +167,8 @@ def install(from_config: Path | None, data_dir: Path | None, shortcuts: bool = T
         _run(["sc.exe", "sdset", SERVICE_NAME, sd.replace("(A;;CCLCSWLOCRRC;;;IU)", "(A;;CCLCSWRPWPDTLOCRRC;;;IU)")])
 
     port = config_port(CONFIG)
-    _powershell(firewall_script(INSTALL_DIR))
+    for c in firewall_commands(INSTALL_DIR):
+        _run(c, check=c.startswith("netsh advfirewall firewall add"))
     if shortcuts:   # Setup.exe makes its own
         _shortcuts(exe, create=True)
 
@@ -168,24 +178,26 @@ def install(from_config: Path | None, data_dir: Path | None, shortcuts: bool = T
     print(f"{stamp()} Installed; running from {exe}")
 
 
-def firewall_script(install_dir: Path) -> str:
-    """PowerShell that (re)creates the inbound rules, on private/domain networks only, TCP and UDP, for
+FIREWALL_DELETE = f'netsh advfirewall firewall delete rule name="{FIREWALL_RULE}"'
+
+
+def firewall_commands(install_dir: Path) -> list[str]:
+    """netsh commands that (re)create the inbound rules, on private/domain networks only, TCP and UDP, for
     every program in Airlog that listens: Airlog.exe (web UI, Icecast-style push input) and the bundled
     ffmpeg.exe (SRT / UDP / RTP receive, SRT-listener outputs). A service gets no "allow?" prompt, so
-    anything not covered here is silently blocked."""
-    rules = [f"New-NetFirewallRule -DisplayName {_ps_quote(FIREWALL_RULE)} -Direction Inbound -Action Allow "
-             f"-Program {_ps_quote(install_dir / prog)} -Protocol {proto} -Profile Private,Domain | Out-Null"
-             for prog in ("Airlog.exe", "ffmpeg.exe") for proto in ("TCP", "UDP")]
-    return (f"Get-NetFirewallRule -DisplayName {_ps_quote(FIREWALL_RULE)} -ErrorAction SilentlyContinue | "
-            "Remove-NetFirewallRule; " + "; ".join(rules))
+    anything not covered here is silently blocked. netsh rather than PowerShell: antivirus software
+    treats a hidden PowerShell changing the firewall as suspicious."""
+    return [FIREWALL_DELETE] + [
+        f'netsh advfirewall firewall add rule name="{FIREWALL_RULE}" dir=in action=allow '
+        f'program="{install_dir / prog}" protocol={proto} profile=private,domain enable=yes'
+        for prog in ("Airlog.exe", "ffmpeg.exe") for proto in ("TCP", "UDP")]
 
 
 def uninstall() -> None:
     _stop_service()
     if service_state() is not None:
         _run(["sc.exe", "delete", SERVICE_NAME], check=True)
-    _powershell(f"Get-NetFirewallRule -DisplayName {_ps_quote(FIREWALL_RULE)} -ErrorAction SilentlyContinue | "
-                f"Remove-NetFirewallRule", check=False)
+    _run(FIREWALL_DELETE)
     _shortcuts(INSTALL_DIR / "Airlog.exe", create=False)
     print(f"{stamp()} Uninstalled (settings and recordings kept)")
 
@@ -200,21 +212,29 @@ def admin_command(action: str, from_config: Path | None = None, data_dir: Path |
                      "--data-dir", str(data_dir or default_data_dir())]
         return run_elevated(args)
     INSTALL_LOG.parent.mkdir(parents=True, exist_ok=True)
+    INSTALL_RESULT.unlink(missing_ok=True)
+    code = 1
     with open(INSTALL_LOG, "w", encoding="utf-8") as f:
         sys.stdout = sys.stderr = f
         try:
             install(from_config, data_dir, shortcuts) if action == "install" else uninstall()
-            return 0
+            code = 0
         except Exception:
             traceback.print_exc()
-            return 1
+    sys.stdout, sys.stderr = sys.__stdout__, sys.__stderr__
+    try:
+        INSTALL_RESULT.write_text(str(code))
+    except OSError:
+        pass
+    return code
 
 
 def run_elevated(args: list[str]) -> int:
     """Re-run this exe with admin rights (UAC prompt) and wait for it."""
     arglist = " ".join(f'"{a}"' if " " in a else a for a in args)
     p = _powershell(f"try {{ $p = Start-Process -FilePath {_ps_quote(sys.executable)} -ArgumentList {_ps_quote(arglist)} "
-                    f"-Verb RunAs -Wait -PassThru; exit $p.ExitCode }} catch {{ exit 1223 }}", check=False)
+                    f"-Verb RunAs -Wait -PassThru; exit $p.ExitCode }} catch {{ exit 1223 }}", check=False,
+                    timeout=900)   # includes the UAC prompt and the install itself
     return p.returncode
 
 
