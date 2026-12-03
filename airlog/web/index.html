@@ -82,14 +82,19 @@ footer{display:flex;justify-content:space-between;color:var(--dim);font-size:12p
 .sheet h3{margin:16px 0 8px;font-size:13px;color:var(--dim);text-transform:uppercase;letter-spacing:.06em}
 .frow{display:grid;grid-template-columns:170px 1fr;gap:8px;align-items:center;margin:6px 0}
 .frow .hint{grid-column:2;color:var(--dimmer);font-size:12px;margin-top:-4px}
-.outs{display:flex;flex-wrap:wrap;gap:4px 14px}
+.outs{display:flex;flex-wrap:wrap;gap:8px 18px}
 .outs .o{white-space:nowrap;display:inline-flex;align-items:center;gap:6px}
 .outs .o.isoff{color:var(--dimmer)}
-/* per-output on/off switch */
-.sw{position:relative;width:26px;height:14px;border-radius:7px;border:0;padding:0;background:var(--line);cursor:pointer;flex:none}
-.sw::after{content:"";position:absolute;top:2px;left:2px;width:10px;height:10px;border-radius:50%;background:var(--dim);transition:left .15s}
-.sw.on{background:var(--green)}
-.sw.on::after{left:14px;background:#fff}
+/* per-output on/off switch: big and labelled, red when off, so an output left off is obvious */
+.sw{position:relative;width:56px;height:26px;border-radius:13px;border:2px solid var(--red);padding:0;
+  background:rgba(229,72,77,.16);cursor:pointer;flex:none;transition:background .15s,border-color .15s}
+.sw::before{content:"OFF";position:absolute;right:7px;top:50%;transform:translateY(-50%);font:700 10px/1 system-ui,sans-serif;
+  letter-spacing:.05em;color:var(--red)}
+.sw::after{content:"";position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;background:var(--red);transition:left .15s}
+.sw.on{background:var(--green);border-color:var(--green)}
+.sw.on::before{content:"ON";right:auto;left:8px;color:#fff}
+.sw.on::after{left:32px;background:#fff}
+.sw:not(:disabled):hover{filter:brightness(1.15)}
 .sw:disabled{cursor:default;opacity:.5}
 .sw:focus-visible{outline:2px solid var(--amber);outline-offset:2px}
 .altbar:empty{display:none}
@@ -1204,7 +1209,8 @@ const FIELDS = [
   ["channels","Channels","select",[[2,"Stereo"],[1,"Mono"]]],
   ["Backup source"],
   ["backup_enabled","Use a backup source","bool",null,"Runs alongside the main source and takes over automatically if the main one drops out or goes silent","backup:"],
-  ["backup_source_type","Backup","select",[["stream","Internet stream"],["device","Sound card input"],["receive","Receive a stream (SRT / UDP / RTP / Icecast push)"],["custom","Custom ffmpeg input"]],null,"backup:on"],
+  ["backup_source_type","Backup","select",[["stream","Internet stream"],["device","Sound card input"],["receive","Receive a stream (SRT / UDP / RTP / Icecast push)"],["files","Folder of audio files (played in a loop)"],["custom","Custom ffmpeg input"]],null,"backup:on"],
+  ["backup_files_dir","Folder","folder",null,"A folder on the recorder, e.g. a sustaining playlist. MP3, WAV, FLAC, Ogg, Opus, M4A/AAC…, played in file-name order and looped. Files added later are picked up on the next loop","backup:files"],
   ["backup_stream_url","Stream URL","text",null,"e.g. your station's public stream as the backup for an STL feed","backup:stream"],
   ["backup_device_backend","Driver","select","backends",null,"backup:device"],
   ["backup_device_name","Input","device",null,"Pick from the list, or type e.g. plughw:1,0","backup:device"],
@@ -1443,13 +1449,13 @@ async function browseTo(path){
   if (r.audio_count){
     const shown = r.audio.slice(0, 50).map(esc).join(", ");
     files = `<b>${r.audio_count} audio file${r.audio_count > 1 ? "s" : ""}</b> here: ${shown}${r.audio_count > 50 ? ", …" : ""}`;
-  } else if (brField === "alt_files_dir") files = "No audio files in this folder";
+  } else if (brField === "alt_files_dir" || brField === "backup_files_dir") files = "No audio files in this folder";
   if (r.other_count) files += `${files ? " · " : ""}${r.other_count} other file${r.other_count > 1 ? "s" : ""}`;
   $("brfiles").innerHTML = files;
 }
 function openBrowser(field){
   brField = field;
-  $("brtitle").firstChild.textContent = ({alt_files_dir: "Folder of audio files for the alternative input", archive_dir: "Hourly archive folder",
+  $("brtitle").firstChild.textContent = ({alt_files_dir: "Folder of audio files for the alternative input", backup_files_dir: "Folder of audio files for the backup source", archive_dir: "Hourly archive folder",
     spool_dir: "Buffer folder", grabs_dir: "Saved grabs folder"}[field] || "Choose a folder") + " ";
   $("browser").classList.add("on");
   browseTo($("f_" + field).value.trim()).then(() => $("bruse").focus());

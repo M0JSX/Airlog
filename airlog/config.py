@@ -36,7 +36,8 @@ BACKUP_KEYS = ("source_type", "stream_url", "device_backend", "device_name", "cu
                "receive_protocol", "receive_port", "receive_latency_ms", "receive_passphrase", "receive_password",
                "receive_group", "receive_sdp")
 # The alternative (internet-safe) input has its own copy of these, as alt_<name>.
-ALT_KEYS = BACKUP_KEYS + ("files_dir",)
+BACKUP_KEYS = BACKUP_KEYS + ("files_dir",)
+ALT_KEYS = BACKUP_KEYS
 OLD_SWITCH_NOTE = "This only changes the internet stream. The hospital service and the recording always carry the programme."
 ALT_MODES = ("manual", "schedule", "permanent")
 
@@ -138,6 +139,7 @@ class Config:
     backup_receive_password: str = ""
     backup_receive_group: str = ""
     backup_receive_sdp: str = ""
+    backup_files_dir: str = ""
     failover_after_s: float = 5.0     # main gives no audio for this long -> switch to the backup
     failover_silence_s: int = 60      # main silent this long while the backup isn't -> backup (0 = off)
     failover_return_s: int = 30       # main healthy again for this long -> switch back
