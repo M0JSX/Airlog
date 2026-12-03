@@ -46,7 +46,7 @@ EDITABLE = [
     "archive_enabled", "archive_dir", "archive_pattern", "archive_format", "archive_bitrate_kbps",
     "split_minutes", "archive_keep_days",
     "buffer_minutes", "spool_dir", "grabs_dir", "grab_format", "grab_pattern", "grab_preroll_s",
-    "silence_alert_db", "silence_alert_s", "autostart", "default_view", "split_controls", "web_password",
+    "silence_alert_db", "silence_alert_s", "autostart", "default_view", "clock_display", "split_controls", "web_password",
     "identify_songs", "identify_interval_s", "announce", "trusted_lan", "switch_password", "switch_port", "switch_note", "lan_switch",
     "receive_protocol", "receive_port", "receive_latency_ms", "receive_passphrase", "receive_password",
     "receive_group", "receive_sdp", "outputs",
@@ -504,6 +504,9 @@ def create_app(holder: Holder) -> Flask:
             can_edit=can_admin(),
             can_switch=can_switch(),
             default_view=cfg.default_view,
+            clock_display=cfg.clock_display,
+            running_since=e.started_at,
+            stalled_s=round(e.stalled_for(now), 1),
             split_controls=cfg.split_controls,
             streaming=bool(e.running and e.outputs.streaming),
             streaming_wanted=e.streaming_wanted(),
@@ -770,6 +773,8 @@ def create_app(holder: Holder) -> Flask:
                 return err("The switch page password must be different from the web password")
         if len(trial.switch_note) > 600:
             return err("The switch page note is too long (600 characters at most)")
+        if trial.clock_display not in ("clock", "running", "both"):
+            return err("Unknown clock display")
         if trial.default_view not in ("full", "simple"):
             return err("Main page layout must be full or simple")
         if not trial.split_controls:

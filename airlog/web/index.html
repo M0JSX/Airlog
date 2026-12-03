@@ -37,6 +37,9 @@ header{display:flex;flex-wrap:wrap;gap:16px;align-items:center;justify-content:s
 .sub{color:var(--dim);font-size:13px;margin-top:2px;max-width:60vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hright{display:flex;align-items:center;gap:18px;flex-wrap:wrap}
 #clock{font:700 28px var(--mono)}
+#clock.stalled{color:var(--red)}
+#runtime{font:600 13px var(--mono);color:var(--dim);text-align:right;min-height:1.2em;white-space:nowrap}
+#runtime.stalled{color:var(--red);font-weight:700}
 #silence{color:var(--red);font-weight:700;font-size:13px;text-align:right;min-height:1.2em}
 .hbtns{display:flex;flex-direction:column;gap:6px}
 [hidden]{display:none!important}
@@ -185,7 +188,7 @@ body.simple main > :not(#simple){display:none !important}
   </div>
   <div class="hright">
     <canvas id="meter" width="340" height="48" style="width:340px;height:48px"></canvas>
-    <div><div id="clock">--:--:--</div><div id="silence"></div></div>
+    <div><div id="clock">--:--:--</div><div id="runtime"></div><div id="silence"></div></div>
     <div class="hbtns">
       <button id="recbtn" class="rec">● Record</button>
       <button id="recbtn2" class="rec" hidden>● Start Recording</button>
@@ -337,6 +340,20 @@ const p2 = n => String(n).padStart(2, "0");
 function hms(t, tenths=true){
   const x = d(t); let s = `${p2(x.getUTCHours())}:${p2(x.getUTCMinutes())}:${p2(x.getUTCSeconds())}`;
   return tenths ? s + "." + Math.floor(x.getUTCMilliseconds()/100) : s;
+}
+// How long the recorder has been running: "04:12:33", or "3d 04:12:33".
+function longDur(s){
+  s = Math.max(0, Math.floor(s));
+  const days = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  return (days ? days + "d " : "") + `${p2(h)}:${p2(m)}:${p2(s % 60)}`;
+}
+function runningFor(){
+  return st && st.running && st.running_since ? Math.max(0, serverNow() - st.running_since) : null;
+}
+// No new audio reaching the recording for this long (0 while it's flowing).
+const STALL_ALERT_S = 5;
+function stalledFor(){
+  return st && st.running && st.stalled_s >= STALL_ALERT_S ? st.stalled_s + elapsed() : 0;
 }
 function dur(s){
   s = Math.max(0, s); const h = Math.floor(s/3600), m = Math.floor(s%3600/60), sec = (s%60).toFixed(1).padStart(4,"0");
@@ -540,6 +557,7 @@ function problems(s){
   } else if (fo && !["recording", "waiting"].includes(fo.backup.status)){
     out.push(["warn", `The backup source isn't ready (${fo.backup.status})`]);
   }
+  if (s.status === "recording" && s.stalled_s >= STALL_ALERT_S) out.push(["bad", `Stalled: no new audio for ${ago(s.stalled_s)}`]);
   if (s.status === "recording" && s.silence_s >= s.silence_alert_s) out.push(["warn", `Silence for ${ago(s.silence_s)}`]);
   for (const o of s.outputs || []){
     if (o.enabled === false || !s.streaming_wanted) continue;
@@ -581,9 +599,10 @@ function renderSimple(s, offline){
   const now = s.server_time, t = [];
   const word = {recording: s.archive_enabled ? "Recording" : "Live, not recording", starting: "Connecting…",
                 reconnecting: "Reconnecting…", waiting: "Waiting for a sender", error: "Problem", stopped: "Stopped"};
+  const ran = s.running && s.running_since ? `Running ${longDur(now - s.running_since)}` : "";
   t.push(tile("<span>Recorder</span>", esc(word[s.status] || s.status),
-    s.archive ? esc(`${s.archive.name} · ${ago(now - s.archive.start)} so far`)
-              : esc(s.archive_enabled ? "" : "Archive off: recordings aren't being saved")));
+    esc([ran, s.archive ? `${s.archive.name} · ${ago(now - s.archive.start)} so far`
+                        : (s.archive_enabled ? "" : "Archive off: recordings aren't being saved")].filter(Boolean).join(" · "))));
   const fo = s.failover, onBackup = fo && fo.active === "backup";
   const peak = Math.max(...(s.level || [-90, -90]));
   const lvl = s.status === "recording" ? `<div class="lvl"><i style="width:${Math.round(Math.max(0, Math.min(1, (peak + 48) / 48)) * 100)}%"></i></div>` : "";
@@ -891,9 +910,28 @@ function drawWave(){
 
 function frame(){
   drawMeter(); if (!isSimple()) drawWave();
-  $("clock").textContent = st ? hms(serverNow(), false) : "--:--:--";
+  drawClock();
   if (sel.a != null && sel.b == null && st) $("dur").textContent = "+" + dur((live() ?? sel.a) - sel.a);
   requestAnimationFrame(frame);
+}
+
+// The big display: the clock, how long it's been running, or both (Settings → Clock display). A stall
+// (running, but no new audio arriving) turns it red whichever is shown.
+function drawClock(){
+  const mode = (st && st.clock_display) || "clock", run = runningFor(), stall = stalledFor();
+  const runTxt = run == null ? (st ? "Not running" : "") : longDur(run);
+  let big = !st ? "--:--:--" : mode === "running" ? (run == null ? "--:--:--" : longDur(run)) : hms(serverNow(), false);
+  let small = "", tip = "";
+  if (stall) small = `⚠ STALLED ${longDur(stall).replace(/^00:/, "")}`;
+  else if (mode === "both") small = run == null ? runTxt : `running ${runTxt}`;
+  else if (mode === "running") small = run == null ? runTxt : `running time · ${hms(serverNow(), false)}`;
+  if (stall) tip = `No new audio has reached the recording for ${Math.floor(stall)} s. `;
+  if (st && st.running_since) tip += `Running since ${new Date((st.running_since + st.tz_offset) * 1000).toISOString().slice(0, 16).replace("T", " ")} (recorder's time)`;
+  const c = $("clock"), r = $("runtime");
+  if (c.textContent !== big) c.textContent = big;
+  if (r.textContent !== small) r.textContent = small;
+  c.classList.toggle("stalled", !!stall); r.classList.toggle("stalled", !!stall);
+  if (c.title !== tip){ c.title = tip; r.title = tip; }
 }
 
 // ------------------------------------------------------------ selection
@@ -1190,6 +1228,7 @@ const FIELDS = [
   ["station_name","Station name","text"],
   ["autostart","Record when the service starts","bool"],
   ["split_controls","Separate recording and streaming buttons","bool",null,"<b>Start/Stop Recording</b> and <b>Start/Stop Streaming</b> instead of one Record button. Each switches straight away while the other carries on, and is remembered over a restart. Turning this off puts streaming back on"],
+  ["clock_display","Clock display","select",[["clock","Clock"],["running","How long it's been running"],["both","Both: clock, with running time underneath"]],"Running time counts from when the recorder last started (Start, a restart after saving settings, or the computer starting). Either way, it turns red with STALLED if no new audio has arrived for 5 seconds"],
   ["default_view","Main page layout","select",[["full","Full: timeline, grabs, songs and log"],["simple","Simple: just whether everything's working"]],"For browsers that haven't chosen. Anyone can switch with the Simple view / Full view button; each browser remembers its choice"],
   ["Source"],
   ["source_type","Source","select",[["stream","Internet stream"],["device","Sound card input"],["receive","Receive a stream (SRT / UDP / RTP / Icecast push)"],["custom","Custom ffmpeg input"]]],

@@ -253,6 +253,12 @@ browsers that haven't chosen see first (Full unless you change it).
 - **Hourly archive** lists the finished hourly files to play or download.
 
   ![The Hourly archive tab](docs/screenshots/archive.png)
+- **Clock and running time:** Settings → **Clock display** shows the clock (the
+  default), how long the recorder has been running, or both. Running time counts
+  from the last start (Start, a restart after saving settings, or the computer
+  starting). Whichever is shown turns red with **STALLED** if no new audio has
+  reached the recording for 5 seconds, even when the source still says it's
+  connected; the Simple view lists it as a problem too.
 - **Output switches:** each output listed under the station name has an on/off
   switch: green with **ON**, or red with **OFF** so an output left off stands
   out. It takes effect straight away and is saved, and the recording isn't
