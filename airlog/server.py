@@ -53,7 +53,7 @@ EDITABLE = [
     "backup_enabled", "backup_source_type", "backup_stream_url", "backup_device_backend", "backup_device_name",
     "backup_custom_input_args", "backup_source_delay_s", "backup_receive_protocol", "backup_receive_port",
     "backup_receive_latency_ms", "backup_receive_passphrase", "backup_receive_password", "backup_receive_group",
-    "backup_receive_sdp", "failover_after_s", "failover_silence_s", "failover_return_s",
+    "backup_receive_sdp", "backup_files_dir", "failover_after_s", "failover_silence_s", "failover_return_s",
 ]
 SECRET_FIELDS = ("web_password", "switch_password", "receive_password", "receive_passphrase",
                  "backup_receive_password", "backup_receive_passphrase",
@@ -802,6 +802,8 @@ def create_app(holder: Holder) -> Flask:
                     raise ValueError("enter the stream URL")
                 elif b.source_type == "custom" and "-i" not in b.custom_input_args:
                     raise ValueError("custom input arguments must contain -i")
+                elif b.source_type == "files" and not b.files_dir.strip():
+                    raise ValueError("choose the folder of audio files")
             except ValueError as ex:
                 return err(f"Backup source: {ex}")
             if (trial.source_type == "receive" and b.source_type == "receive"

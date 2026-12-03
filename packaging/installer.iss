@@ -1,5 +1,5 @@
 ; Inno Setup script for Airlog. Built by build_windows.ps1 after PyInstaller:
-;   iscc /DAppVersion=1.6.17 packaging\installer.iss
+;   iscc /DAppVersion=1.7.0 packaging\installer.iss
 ; Output: dist\Airlog-Setup-<version>.exe
 ;
 ; Installs to Program Files and registers the "Airlog Recorder" Windows service
@@ -7,7 +7,7 @@
 ; Running a newer Setup over an existing install upgrades it in place.
 
 #ifndef AppVersion
-  #define AppVersion "1.6.17"
+  #define AppVersion "1.7.0"
 #endif
 
 [Setup]
@@ -36,6 +36,8 @@ WizardStyle=modern
 ; A Windows service needs an all-users, admin install.
 PrivilegesRequired=admin
 CloseApplications=yes
+; Always keep a log (%TEMP%\Setup Log <date> #nnn.txt): what was running, what was closed, what was in use.
+SetupLogging=yes
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"
@@ -101,28 +103,73 @@ begin
   WorkPage.SetProgress(N mod 41, 40);
 end;
 
+function Wmi: Variant;
+var
+  Locator: Variant;
+begin
+  Locator := CreateOleObject('WbemScripting.SWbemLocator');
+  Result := Locator.ConnectServer('.', 'root\CIMV2');
+end;
+
+procedure KillTree(Pid: Integer; const What: String);
+var
+  Code: Integer;
+begin
+  Log(Format('Closing %s (%d) and anything it started', [What, Pid]));
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /PID ' + IntToStr(Pid), '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
+// The recorder service's process, if it's still running (0 if not). Found from the service itself, so it
+// doesn't depend on being able to read the process's path.
+function ServicePid: Integer;
+var
+  Svc, Svcs, S: Variant;
+begin
+  Result := 0;
+  try
+    Svc := Wmi;
+    Svcs := Svc.ExecQuery('SELECT ProcessId FROM Win32_Service WHERE Name=''' + ServiceName + '''');
+    if Svcs.Count > 0 then
+    begin
+      S := Svcs.ItemIndex(0);
+      if not VarIsNull(S.ProcessId) then
+        Result := S.ProcessId;
+    end;
+  except
+    Log('Could not query the service: ' + GetExceptionMessage);
+  end;
+end;
+
 // Processes running from the install folder (only those whose command line contains Match, if given).
-// Kill: close them too.
+// Kill: close them too. A process whose path Windows won't show is counted if it's called Airlog.exe.
 function FromApp(const Match: String; Kill: Boolean): Integer;
 var
-  Locator, Services, Procs, P: Variant;
-  I, Pid, Code: Integer;
+  Svc, Procs, P: Variant;
+  I, Pid: Integer;
   Prefix, Path, Cmd: String;
 begin
   Result := 0;
   Prefix := Lowercase(AddBackslash(ExpandConstant('{app}')));
   try
-    Locator := CreateOleObject('WbemScripting.SWbemLocator');
-    Services := Locator.ConnectServer('.', 'root\CIMV2');
-    Procs := Services.ExecQuery('SELECT ProcessId, ExecutablePath, CommandLine FROM Win32_Process');
+    Svc := Wmi;
+    Procs := Svc.ExecQuery('SELECT ProcessId, Name, ExecutablePath, CommandLine FROM Win32_Process');
     for I := 0 to Procs.Count - 1 do
     begin
       P := Procs.ItemIndex(I);
       if VarIsNull(P.ExecutablePath) then
-        Continue;
-      Path := P.ExecutablePath;
-      if Pos(Prefix, Lowercase(Path)) <> 1 then
-        Continue;
+      begin
+        if VarIsNull(P.Name) then
+          Continue;
+        Path := P.Name;
+        if CompareText(Path, 'Airlog.exe') <> 0 then
+          Continue;
+      end
+      else
+      begin
+        Path := P.ExecutablePath;
+        if Pos(Prefix, Lowercase(Path)) <> 1 then
+          Continue;
+      end;
       if Match <> '' then
       begin
         if VarIsNull(P.CommandLine) then
@@ -135,9 +182,7 @@ begin
       if Kill then
       begin
         Pid := P.ProcessId;
-        Log(Format('Closing %s (%d)', [Path, Pid]));
-        Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /PID ' + IntToStr(Pid), '', SW_HIDE,
-             ewWaitUntilTerminated, Code);
+        KillTree(Pid, Path);
       end;
     end;
   except
@@ -145,14 +190,63 @@ begin
   end;
 end;
 
-// Upgrade: stop the service and wait (up to 20 s) until nothing runs from the install folder, then close
-// whatever is left, so no file is locked. The service can report "stopped" before its process has
-// exited, and an archive encoder may still be finishing its file; a locked vcruntime140.dll once broke
-// an upgrade.
+var
+  MovedCount: Integer;
+
+// Remove the previous version's program files before the new ones are copied. A file that can't be
+// deleted because something still has it open (antivirus scanning it, a process Setup couldn't close) is
+// renamed into _old instead: Windows allows renaming a DLL that's in use, so the new copy can go in
+// without the "DeleteFile failed; code 5" prompt. _old is emptied on the next upgrade or uninstall.
+procedure ClearFolder(const Dir, Trash: String);
+var
+  F: TFindRec;
+  P, Dest: String;
+begin
+  if not FindFirst(Dir + '\*', F) then
+    Exit;
+  try
+    repeat
+      if (F.Name = '.') or (F.Name = '..') then
+        Continue;
+      P := Dir + '\' + F.Name;
+      if (F.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
+      begin
+        if CompareText(P, Trash) = 0 then
+          Continue;
+        ClearFolder(P, Trash);
+        RemoveDir(P);
+      end
+      else if (CompareText(Copy(F.Name, 1, 5), 'unins') = 0) and (CompareText(Dir, ExpandConstant('{app}')) = 0) then
+        Continue                                   // the uninstaller and its log: Setup updates them
+      else if not DeleteFile(P) then
+      begin
+        ForceDirectories(Trash);
+        MovedCount := MovedCount + 1;
+        Dest := Trash + '\' + IntToStr(GetTickCount) + '-' + IntToStr(MovedCount) + '-' + F.Name;
+        if RenameFile(P, Dest) then
+          Log('In use, moved aside: ' + P)
+        else
+          Log('In use and could not be moved aside: ' + P);
+      end;
+    until not FindNext(F);
+  finally
+    FindClose(F);
+  end;
+end;
+
+// Upgrade: stop the service and wait (up to 20 s) until it and everything running from the install folder
+// have gone, then close whatever is left, so no file is locked. The service can report "stopped" before
+// its process has exited, and an archive encoder may still be finishing its file.
+function StillRunning: Boolean;
+begin
+  Result := (ServicePid <> 0) or (FromApp('', False) > 0);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Code, I: Integer;
+  Code, I, Pid: Integer;
   Start: DWord;
+  Trash: String;
 begin
   Result := '';
   WorkPage.SetText('Stopping the Airlog Recorder service...', '');
@@ -162,17 +256,32 @@ begin
     Exec(ExpandConstant('{sys}\sc.exe'), 'stop ' + ServiceName, '', SW_HIDE, ewWaitUntilTerminated, Code);
     I := 0;
     Start := GetTickCount;
-    while (SecondsSince(Start) < 20) and (FromApp('', False) > 0) do
+    while (SecondsSince(Start) < 20) and StillRunning do
     begin
       Sleep(StepMs);
       I := I + 1;
       Tick(I);
     end;
-    if FromApp('', False) > 0 then
+    if StillRunning then
     begin
       WorkPage.SetText('Closing what is still running from the Airlog folder...', '');
+      Pid := ServicePid;
+      if Pid <> 0 then
+        KillTree(Pid, 'the Airlog Recorder service');
       FromApp('', True);
-      Sleep(800);
+      Sleep(1500);
+      if StillRunning then
+        Log('Still running after closing: Setup carries on and moves aside any file in use');
+    end;
+    if DirExists(ExpandConstant('{app}')) then
+    begin
+      WorkPage.SetText('Removing the previous version...', '');
+      Trash := ExpandConstant('{app}\_old');
+      DelTree(Trash, True, True, True);              // what an earlier upgrade moved aside, if it's free now
+      MovedCount := 0;
+      ClearFolder(ExpandConstant('{app}'), Trash);
+      if MovedCount > 0 then
+        Log(Format('%d file(s) were in use and were moved aside to %s', [MovedCount, Trash]));
     end;
   finally
     WorkPage.Hide;

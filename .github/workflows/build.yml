@@ -82,15 +82,36 @@ jobs:
           }
           Check-Running
 
+          Write-Host "-- upgrade while something outside the folder holds VCRUNTIME140.dll open (as antivirus can)"
+          $dll = "$app\_internal\VCRUNTIME140.dll"
+          if (-not (Test-Path $dll)) { throw "$dll isn't there" }
+          # rundll32 loads the DLL, finds no such entry point and sits on its error box, keeping it loaded.
+          $holder = Start-Process "$env:SystemRoot\System32\rundll32.exe" -ArgumentList "`"$dll`",NoSuchEntry" -PassThru
+          Start-Sleep 2
+          if ($holder.HasExited) { throw "the stand-in holder didn't stay running" }
+          $deleted = $true
+          try { Remove-Item $dll -ErrorAction Stop } catch { $deleted = $false; Write-Host "   held: $($_.Exception.Message)" }
+          if ($deleted) { throw "the DLL wasn't actually held" }
+          $t3 = Measure-Command { Run-Setup $setup "$env:RUNNER_TEMP\setup3.log" }
+          Select-String -Path "$env:RUNNER_TEMP\setup3.log" -Pattern "Airlog Recorder service|Closing|moved aside|In use" | ForEach-Object { Write-Host "   $($_.Line)" }
+          if (-not (Select-String -Path "$env:RUNNER_TEMP\setup3.log" -Pattern "In use, moved aside: .*VCRUNTIME140\.dll" -Quiet)) {
+            throw "Setup didn't move the held DLL aside"
+          }
+          if ($holder.HasExited) { throw "Setup closed a program outside the Airlog folder" }
+          if ($t3.TotalSeconds -gt 120) { throw ("the upgrade took {0:N0} s" -f $t3.TotalSeconds) }
+          Check-Running
+          Stop-Process -Id $holder.Id -Force
+
           Write-Host "-- uninstall"
           Run-Setup "$app\unins000.exe" "$env:RUNNER_TEMP\uninstall.log"
           # The uninstaller re-launches itself from a temp folder, so wait for it to finish.
           $end = (Get-Date).AddSeconds(120)
-          while (((Get-Service AirlogRecorder -ErrorAction SilentlyContinue) -or (Test-Path "$app\Airlog.exe")) -and (Get-Date) -lt $end) {
+          while (((Get-Service AirlogRecorder -ErrorAction SilentlyContinue) -or (Test-Path $app)) -and (Get-Date) -lt $end) {
             Start-Sleep 1
           }
           if (Get-Service AirlogRecorder -ErrorAction SilentlyContinue) { throw "service still installed" }
           if (Test-Path "$app\Airlog.exe") { throw "Airlog.exe still in Program Files" }
+          if (Test-Path "$app\_old") { throw "the moved-aside files were left behind" }
           if (@(Get-NetFirewallRule -DisplayName "Airlog Recorder" -ErrorAction SilentlyContinue).Count) { throw "firewall rules left behind" }
           Write-Host "   service, files and firewall rules removed"
 
@@ -98,7 +119,7 @@ jobs:
         if: always()
         shell: pwsh
         run: |
-          foreach ($f in "setup1.log", "setup2.log", "uninstall.log") {
+          foreach ($f in "setup1.log", "setup2.log", "setup3.log", "uninstall.log") {
             $p = "$env:RUNNER_TEMP\$f"
             if (Test-Path $p) { Write-Host "===== $f"; Get-Content $p | Select-Object -Last 60 }
           }

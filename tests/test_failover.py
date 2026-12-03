@@ -53,12 +53,14 @@ class Sender:
 
 def make(name, port, **kw) -> Engine:
     d = TMP / name
-    cfg = Config(station_name=name, source_type="receive", receive_protocol="udp", receive_port=port,
-                 archive_dir=str(d / "arch"), grabs_dir=str(d / "grabs"), spool_dir=str(d / "spool"),
-                 buffer_minutes=5, identify_songs=False, web_port=1,
-                 backup_enabled=True, backup_source_type="custom",
-                 backup_custom_input_args="-re -f lavfi -i sine=frequency=880:sample_rate=48000",
-                 failover_after_s=3, failover_silence_s=4, failover_return_s=5, **kw)
+    base = dict(station_name=name, source_type="receive", receive_protocol="udp", receive_port=port,
+                archive_dir=str(d / "arch"), grabs_dir=str(d / "grabs"), spool_dir=str(d / "spool"),
+                buffer_minutes=5, identify_songs=False, web_port=1,
+                backup_enabled=True, backup_source_type="custom",
+                backup_custom_input_args="-re -f lavfi -i sine=frequency=880:sample_rate=48000",
+                failover_after_s=3, failover_silence_s=4, failover_return_s=5)
+    base.update(kw)
+    cfg = Config(**base)
     e = Engine(cfg)
     e.on_log = lambda line, err: print("   ", line) if ("BACKUP" in line or "main source" in line) else None
     return e
@@ -155,6 +157,55 @@ try:
 finally:
     e2.stop()
 
+print("-- backup is a folder of audio files: main fails -> the playlist goes to air, and back")
+fdir = TMP / "playlist"
+fdir.mkdir()
+for name, fmt, rate in (("01 Sustaining", "mp3", 44100), ("02 Ident", "wav", 22050)):
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"sine=frequency=660:sample_rate={rate}",
+                    "-t", "2", "-ac", "1", f"{fdir}/{name}.{fmt}"], check=True)
+port3 = free_udp()
+snd3 = Sender(port3)
+snd3.start()
+e4 = make("D", port3, backup_source_type="files", backup_files_dir=str(fdir))
+e4.start()
+try:
+    assert wait(lambda: e4.status == "recording" and e4.backup.status == "recording", 20), \
+        (e4.main.status, e4.backup.status, list(e4.logs)[-5:])
+    assert "files in" in e4.backup.describe() and "(2 files)" in e4.backup.describe(), e4.backup.describe()
+    time.sleep(2)
+    assert e4.active is e4.main
+    snd3.stop()
+    assert wait(lambda: e4.active is e4.backup, 10), "no failover to the playlist"
+    seen = set()
+    end = time.time() + 6
+    while time.time() < end:
+        if e4.backup.playing:
+            seen.add(e4.backup.playing)
+        time.sleep(0.1)
+    assert seen == {"01 Sustaining", "02 Ident"}, seen          # both files, so it's looping
+    assert level(e4) > 5, "playlist on air but silent"
+    snd3.start()
+    assert wait(lambda: e4.active is e4.main, 15), "didn't return to main"
+    print(f"   OK (played {sorted(seen)})")
+finally:
+    e4.stop()
+    snd3.stop()
+
+print("-- settings: a backup folder must be chosen")
+from airlog.server import Holder, create_app  # noqa: E402
+cfg5 = Config(archive_dir=str(TMP / "E/a"), grabs_dir=str(TMP / "E/g"), spool_dir=str(TMP / "E/s"),
+              identify_songs=False, announce=False, autostart=False)
+cfg5.save(TMP / "E.json")
+holder = Holder(Config.load(TMP / "E.json"), TMP / "E.json")
+c = create_app(holder).test_client()
+c.environ_base["REMOTE_ADDR"] = "127.0.0.1"
+r = c.post("/api/config", json={"backup_enabled": True, "backup_source_type": "files", "backup_files_dir": ""})
+assert r.status_code == 400 and "Backup source: choose the folder" in r.get_json()["error"], r.get_json()
+r = c.post("/api/config", json={"backup_enabled": True, "backup_source_type": "files", "backup_files_dir": str(fdir)})
+assert r.status_code == 200, r.get_json()
+assert Config.load(TMP / "E.json").backup_files_dir == str(fdir)
+print("   OK")
+
 print("-- no backup configured: unchanged behaviour")
 e3 = Engine(Config(station_name="C", source_type="custom",
                    custom_input_args="-re -f lavfi -i sine=frequency=440:sample_rate=48000",
@@ -166,4 +217,5 @@ e3.stop()
 print("   OK")
 
 shutil.rmtree(TMP, ignore_errors=True)
-print("failover OK")
+from _finish import finish  # noqa: E402
+finish(holder, "failover OK")

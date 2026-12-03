@@ -92,7 +92,11 @@ version. Setup shows what it's waiting for and gives up with a message rather
 than hanging; if it reports that Airlog was blocked, restore it from the
 antivirus quarantine (use its *report false positive* option too), add an
 exception for `C:\Program Files\Airlog\` and `C:\ProgramData\Airlog\`, and run
-Setup again.
+Setup again. When upgrading, a file that something still has open (antivirus
+scanning it, say) is moved into `C:\Program Files\Airlog\_old\` rather than
+stopping Setup with *DeleteFile failed; code 5*; that folder is cleared on the
+next upgrade or uninstall. Setup always writes a log to
+`%TEMP%\Setup Log <date> #nnn.txt`.
 
 ### Linux
 
@@ -250,7 +254,8 @@ browsers that haven't chosen see first (Full unless you change it).
 
   ![The Hourly archive tab](docs/screenshots/archive.png)
 - **Output switches:** each output listed under the station name has an on/off
-  switch. It takes effect straight away and is saved, and the recording isn't
+  switch: green with **ON**, or red with **OFF** so an output left off stands
+  out. It takes effect straight away and is saved, and the recording isn't
   interrupted: use it to take a stream down without stopping the logger. It
   needs the same permission as Start/Stop.
 - **Settings** edits everything (source, formats, folders, buffer, password).
@@ -447,9 +452,17 @@ is still the safer choice.
 ### Backup source
 
 Settings → **Backup source**. The backup is any kind of source (an internet
-stream, a sound card, a received stream, or custom ffmpeg input) and runs
-alongside the main one all the time, so a switch is instant. A typical setup is
-the STL as the main source and the station's web stream as the backup.
+stream, a sound card, a received stream, a folder of audio files, or custom
+ffmpeg input) and runs alongside the main one all the time, so a switch is
+instant. A typical setup is the STL as the main source and the station's web
+stream as the backup.
+
+**Folder of audio files** plays a sustaining playlist when the main source
+fails: every audio file in the folder (MP3, WAV, FLAC, Ogg, Opus, M4A/AAC…, not
+subfolders), in file-name order, looped. **Browse…** picks the folder on the
+recorder. Files added or removed are picked up on the next time round. It plays
+continuously in the background, so after a failover listeners join it wherever
+it has got to, not at the first file.
 
 - **Switch after no audio for (s)** (default 5): the main source stops
   delivering audio (dropped stream, sender gone, sound card unplugged).
