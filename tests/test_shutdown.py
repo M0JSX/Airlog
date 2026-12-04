@@ -82,10 +82,15 @@ def finish(p, d, how, t0):
     for bad in ("Source ended", "retrying", "reconnecting", "connection lost", "Traceback", "Bad file descriptor",
                 "Archive: started"):
         assert bad not in after, f"{how}: '{bad}' while stopping:\n{after}"
-    assert len(files) == 1, f"{how}: {[f.name for f in files]} (a stub file was started while stopping)"
-    errs = subprocess.run(["ffmpeg", "-v", "error", "-i", str(files[0]), "-f", "null", "-"],
-                          capture_output=True, text=True).stderr.strip()
-    assert not errs, f"{how}: archive file doesn't decode cleanly: {errs[:300]}"
+    # One file per "Archive: started" before stopping: usually one, two if the run crossed the hour (the
+    # hourly file starts on time). Any more is a stub started while stopping.
+    started = text.split("Service stopping", 1)[0].count("Archive: started")
+    assert started >= 1 and len(files) == started, \
+        f"{how}: {[f.name for f in files]}, {started} started before stopping (a stub file was started while stopping)"
+    for f in files:
+        errs = subprocess.run(["ffmpeg", "-v", "error", "-i", str(f), "-f", "null", "-"],
+                              capture_output=True, text=True).stderr.strip()
+        assert not errs, f"{how}: {f.name} doesn't decode cleanly: {errs[:300]}"
 
 
 print("-- stop by SIGTERM to the whole process group (ffmpeg dies with Airlog)")
