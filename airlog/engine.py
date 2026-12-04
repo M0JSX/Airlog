@@ -376,6 +376,7 @@ class Engine:
         self.on_backup_since: float | None = None
         self._main_ok_since: float | None = None
         self._started_mono = 0.0
+        self.started_at: float | None = None
 
         # Encoder outputs sending what's recorded on.
         self.outputs = outputs.OutputSet(self)
@@ -485,6 +486,7 @@ class Engine:
             self._pending_new_segment = True
         self._running = True
         self._started_mono = time.monotonic()
+        self.started_at = time.time()          # for "running for": since this start (Start, a restart, boot)
         self.main.start()
         if self.backup:
             self.backup.start()
@@ -506,6 +508,7 @@ class Engine:
 
     def _stop(self) -> None:
         self._running = False
+        self.started_at = None
         self.outputs.stop()
         self.tracks.close(self.live_time() or time.time())
         for c in (self.main, self.backup, self.alt):
@@ -555,6 +558,16 @@ class Engine:
                 "backup": state(self.backup), "switches": list(self.switches)[-10:]}
 
     # ------------------------------------------------------------------ timeline
+    def stalled_for(self, now: float | None = None) -> float:
+        """While running: how long no new audio has reached the recording (0 if it's flowing). The
+        timeline runs source_delay_s behind the clock, and a block is up to ~0.1 s old when it lands."""
+        if not self._running or not self.started_at:
+            return 0.0
+        now = time.time() if now is None else now
+        live = self.live_time() if self.t0 is not None else None
+        behind = now - float(self.cfg.source_delay_s or 0) - (live if live is not None else self.started_at)
+        return max(0.0, behind - 1.0)
+
     def live_time(self) -> float | None:
         """Wall-clock time of the most recently captured audio."""
         if self.t0 is None:
